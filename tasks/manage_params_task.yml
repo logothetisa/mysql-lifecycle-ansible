@@ -1,0 +1,86 @@
+---
+# -------------------------------------------------------------------------
+# Apply a list of my.cnf parameter changes (mysql_params) and validate.
+# Used by playbooks/mysql_manage_params.yml and
+#         playbooks/mysql_initialize_instance.yml
+#
+# Each item:  name, value, state (present | enabled | disabled | absent;
+#             no state = present)
+#
+# File edits run as root (editing /etc/my.cnf needs write access to /etc).
+# The validation runs as mysql: mysqld must never be started as root,
+# otherwise the keyring component creates its data file as root:root.
+# -------------------------------------------------------------------------
+- name: Apply my.cnf parameter changes
+  become: true
+  become_user: root
+  block:
+    - name: Fail early if no parameters were provided
+      ansible.builtin.assert:
+        that:
+          - mysql_params is defined
+          - mysql_params | length > 0
+        fail_msg: "No parameters supplied. Pass -e @vars/...yml"
+
+    - name: Verify my.cnf exists and back it up before modification
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/backup_mycnf_task.yml"
+
+    # ---------- ENABLED: uncomment ----------
+    - name: "ENABLED - uncomment if commented - it does NOT change values"
+      ansible.builtin.replace:
+        path: "{{ mysql_cnf_path }}"
+        regexp: '^(\s*)#\s*({{ item.name | regex_escape }}\s*=.*)$'
+        replace: '\1\2'
+      loop: "{{ mysql_params | selectattr('state','undefined') | list
+                + mysql_params | selectattr('state','defined') | selectattr('state', 'match', 'enabled') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ---------- DISABLED: comment out ----------
+    - name: "DISABLED - comment out active line"
+      ansible.builtin.replace:
+        path: "{{ mysql_cnf_path }}"
+        regexp: '^(\s*)(?!#)({{ item.name | regex_escape }}\s*=.*)$'
+        replace: '\1#\2'
+      loop: "{{ mysql_params | selectattr('state','defined') | selectattr('state','match','disabled') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ---------- PRESENT: add, or uncomment and update ----------
+    - name: "PRESENT - add or update (enable if commented, after [mysqld])"
+      ansible.builtin.lineinfile:
+        path: "{{ mysql_cnf_path }}"
+        regexp: '^\s*#?\s*{{ item.name | regex_escape }}\s*=.*$'
+        line: "{{ item.name }}={{ item.value }}"
+        insertafter: '^\[{{ mysql_section }}\]'
+        owner: mysql
+        group: mysql
+        mode: "0600"
+      loop: "{{ mysql_params | selectattr('state','undefined') | list
+                + mysql_params | selectattr('state','defined') | selectattr('state','match','present') | list }}"
+      loop_control:
+        label: "{{ item.name }} = {{ item.value | default('') }}"
+
+    # ---------- ABSENT: remove the line entirely ----------
+    - name: "ABSENT - remove parameter line"
+      ansible.builtin.lineinfile:
+        path: "{{ mysql_cnf_path }}"
+        regexp: '^\s*#?\s*{{ item.name | regex_escape }}\s*=.*$'
+        state: absent
+      loop: "{{ mysql_params | selectattr('state','defined') | selectattr('state','match','absent') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    # ---------- VALIDATE (as mysql, never as root) ----------
+    - name: Validate my.cnf after changes
+      ansible.builtin.command:
+        cmd: "mysqld --defaults-file={{ mysql_cnf_path }} --validate-config"
+      become_user: mysql
+      register: mycnf_validate
+      changed_when: false
+      failed_when: mycnf_validate.rc != 0
+
+    - name: Confirm validation passed
+      ansible.builtin.debug:
+        msg: "✅ my.cnf valid on {{ inventory_hostname }} after changes."
+

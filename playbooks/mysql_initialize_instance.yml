@@ -211,7 +211,65 @@
    # - name: Verify plugins, components, keyring and jemalloc
    #   ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/mysql_verify_initialization_task.yml"
 
+    # =========================================================================
+    # STEP 9 — Enable audit log and thread pool in my.cnf
+    # Uses the same toggle files and the same task file as
+    # mysql_manage_params.yml:
+    #   vars/enable_audit_log.yml, vars/enable_thread_pool.yml
+    #   tasks/manage_params_task.yml
+    # Both lists are combined into one run (one backup, one validation).
+    # =========================================================================
+    - name: Load audit log parameters
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../vars/enable_audit_log.yml"
+        name: audit_log_toggle
+
+    - name: Load thread pool parameters
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../vars/enable_thread_pool.yml"
+        name: thread_pool_toggle
+
+    - name: Enable audit log and thread pool in my.cnf
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/manage_params_task.yml"
+      vars:
+        mysql_params: "{{ audit_log_toggle.mysql_params + thread_pool_toggle.mysql_params }}"
+
+    # =========================================================================
+    # STEP 10 — Restart mysqld so audit log and thread pool take effect
+    # =========================================================================
+    - name: Restart mysqld service
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/restart_mysqld_service_task.yml"
+      vars:
+        ansible_become_user: root       # systemd must run as root
+
+    # =========================================================================
+    # STEP 11 — Verify audit log and thread pool plugins are ACTIVE
+    # =========================================================================
+    - name: Query audit_log and thread_pool plugin status
+      ansible.builtin.command:
+        argv:
+          - mysql
+          - "--user={{ vault_mysql_user }}"
+          - "--batch"
+          - "--skip-column-names"
+          - "--execute=SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME IN ('audit_log','thread_pool');"
+      environment:
+        MYSQL_PWD: "{{ vault_mysql_password }}"
+      register: plugin_status
+      changed_when: false
+
+    - name: Assert audit_log and thread_pool are ACTIVE
+      ansible.builtin.assert:
+        that:
+          - plugin_status.stdout is search('audit_log\\s+ACTIVE')
+          - plugin_status.stdout is search('thread_pool\\s+ACTIVE')
+        success_msg: "audit_log and thread_pool are ACTIVE."
+        fail_msg: >-
+          audit_log and/or thread_pool are not ACTIVE. Query returned:
+          {{ plugin_status.stdout_lines }}
+
   post_tasks:
     - name: Initialization complete
       ansible.builtin.debug:
         msg: "✅ MySQL instance initialized on {{ inventory_hostname }}."
+
