@@ -27,21 +27,48 @@
         success_msg: "All required variables are set for {{ inventory_hostname }}."
 
     # -------------------------------------------------------------------------
-    # DEPLOY + VALIDATE  (root writes the file; validate happens BEFORE the
-    # file is written — if invalid, the existing my.cnf is left untouched)
+    # RENDER -> VALIDATE AS mysql -> INSTALL
+    # mysqld must never be started as root: when root starts mysqld, the
+    # keyring component (from /usr/sbin/mysqld.my) is loaded BEFORE mysqld
+    # switches to --user=mysql, and it creates the keyring data file as
+    # root:root. So the candidate file is validated by the mysql user, and
+    # /etc/my.cnf is only replaced if validation passes.
     # -------------------------------------------------------------------------
-    - name: Deploy and validate my.cnf (only writes if valid)
+    - name: Ensure staging directory for my.cnf exists (owned by mysql)
+      ansible.builtin.file:
+        path: "{{ mysql_cnf_backup_dir }}"
+        state: directory
+        owner: mysql
+        group: mysql
+        mode: "0700"
+
+    - name: Render candidate my.cnf (not active yet)
       ansible.builtin.template:
         src: "{{ playbook_dir }}/../templates/{{ mycnf_template }}"
-        dest: "{{ mysql_cnf_path }}"
+        dest: "{{ mysql_cnf_backup_dir }}/my.cnf.candidate"
         owner: mysql
         group: mysql
         mode: "0600"
-        validate: "mysqld --defaults-file=%s --validate-config --user=mysql"
-      # become_user not set -> root (must write the destination)
+
+    - name: Validate candidate my.cnf as the mysql user
+      ansible.builtin.command:
+        cmd: "mysqld --defaults-file={{ mysql_cnf_backup_dir }}/my.cnf.candidate --validate-config"
+      become_user: mysql
+      register: mycnf_candidate_validate
+      changed_when: false
+      failed_when: mycnf_candidate_validate.rc != 0
+
+    - name: Install validated my.cnf
+      ansible.builtin.copy:
+        src: "{{ mysql_cnf_backup_dir }}/my.cnf.candidate"
+        dest: "{{ mysql_cnf_path }}"
+        remote_src: true
+        owner: mysql
+        group: mysql
+        mode: "0600"
 
     # -------------------------------------------------------------------------
-    # DOUBLE-CHECK ON DISK  (runs as the 'mysql' user — cleanest for mysqld)
+    # DOUBLE-CHECK ON DISK  (runs as the 'mysql' user)
     # -------------------------------------------------------------------------
     - name: Double-check the deployed my.cnf on disk
       ansible.builtin.command:
@@ -58,15 +85,6 @@
           Restart mysqld manually during a controlled maintenance window
           for non-dynamic settings to take effect.
 
-#    - name: Verify effective user
-#      ansible.builtin.command: id
-#      become_user: mysql
-#      register: whoami
-#      changed_when: false
-
-#    - name: Show effective user
-#      ansible.builtin.debug:
-#        msg: "{{ whoami.stdout }}"
-
   # NO handlers block — mysqld is never restarted by this playbook.
+
 
